@@ -1,0 +1,111 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "AskAvatar: FastAPI",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "uvicorn",
+      "args": ["app.main:app"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "AskAvatar: Extract PDF Text",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "app.ingestion",
+      "args": ["${input:pdfPath}", "--output", "storage/pages.json"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "AskAvatar: Chunking",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "app.chunking",
+      "args": ["storage/pages.json", "--output", "storage/chunks.json", "--page", "${input:inspectPage}"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "AskAvatar: Batch Embed Chunks",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "app.embeddings",
+      "args": ["${input:chunksPath}", "--batch-size", "${input:embeddingBatchSize}"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "AskAvatar: Inspect Chunk Embedding",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "app.embeddings",
+      "args": [
+        "${input:chunksPath}",
+        "--chunk-id", "${input:chunkId}",
+        "--questions", "${input:firstQuestion}", "${input:secondQuestion}"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "AskAvatar: Retrieval",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "app.retrieval",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "AskAvatar: Answer Generation",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "app.answer_generation",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    }
+  ],
+  "inputs": [
+    {
+      "id": "pdfPath",
+      "type": "promptString",
+      "description": "Path to a local PDF, relative to the workspace or absolute",
+      "default": "data/Triangle-Area-SAA-Recovery-Manual-Steps-1-9-Version-1.2.2.pdf"
+    },
+    {
+      "id": "inspectPage",
+      "type": "promptString",
+      "description": "1-based page number to inspect",
+      "default": "3"
+    },
+    {
+      "id": "chunksPath",
+      "type": "promptString",
+      "description": "Path to saved chunks JSON",
+      "default": "storage/chunks.json"
+    },
+    {
+      "id": "embeddingBatchSize",
+      "type": "promptString",
+      "description": "Maximum chunks per OpenAI request",
+      "default": "128"
+    },
+    {
+      "id": "chunkId",
+      "type": "promptString",
+      "description": "Exact chunk_id from the saved chunks JSON"
+    },
+    {
+      "id": "firstQuestion",
+      "type": "promptString",
+      "description": "First question to compare with the chunk"
+    },
+    {
+      "id": "secondQuestion",
+      "type": "promptString",
+      "description": "Second question to compare with the chunk"
+    }
+  ]
+}

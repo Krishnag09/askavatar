@@ -1,0 +1,44 @@
+[
+  {
+    "id": "solar-cold-charging",
+    "type": "direct",
+    "question": "Can I charge a LiFePO4 battery below freezing?",
+    "expected_page": 3,
+    "expected_keywords": ["0 degrees Celsius", "32 degrees Fahrenheit", "lithium plating"]
+  },
+  {
+    "id": "solar-storage-level",
+    "type": "paraphrase",
+    "question": "What charge percentage should I keep my power station at while stored in a closet?",
+    "expected_page": 3,
+    "expected_keywords": ["50 to 60 percent", "storage"]
+  },
+  {
+    "id": "water-filter-clogged",
+    "type": "direct",
+    "question": "How do I restore flow in a clogged hollow-fiber water filter?",
+    "expected_page": 4,
+    "expected_keywords": ["backflush", "syringe", "clean"]
+  },
+  {
+    "id": "water-altitude-boiling",
+    "type": "paraphrase",
+    "question": "How long should you boil stream water at high mountain elevations?",
+    "expected_page": 4,
+    "expected_keywords": ["3 minutes", "2,000 meters"]
+  },
+  {
+    "id": "water-filter-freezing",
+    "type": "paraphrase",
+    "question": "How can I prevent overnight frost from damaging my squeeze filter?",
+    "expected_page": 4,
+    "expected_keywords": ["sleeping bag", "zip bag", "freezing"]
+  },
+  {
+    "id": "out-of-scope-capital",
+    "type": "out_of_scope",
+    "question": "What is the capital city of France?",
+    "expected_page": null,
+    "expected_keywords": []
+  }
+]

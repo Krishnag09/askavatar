@@ -1,0 +1,24 @@
+[project]
+name = "askavatar"
+version = "0.1.0"
+description = "Minimal PDF-based RAG service scaffold"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "chromadb",
+    "fastapi",
+    "numpy",
+    "openai",
+    "pymupdf",
+    "tiktoken",
+    "uvicorn[standard]",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
