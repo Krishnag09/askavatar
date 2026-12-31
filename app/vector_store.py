@@ -9,7 +9,28 @@ from chromadb.api.models.Collection import Collection
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CHROMA_DIR = PROJECT_ROOT / "chroma_data"
 COLLECTION_NAME = "document_chunks"
+COLLECTION_NAME_V2 = "document_chunks_v2"
+COLLECTION_NAME_V3 = "document_chunks_v3"
+NIST_COLLECTION_NAME_V1 = "nist_chunks_v1"
+NIST_COLLECTION_NAME_V2 = "nist_chunks_v2"
+NIST_COLLECTION_NAME_V3 = "nist_chunks_v3"
 DISTANCE_SPACE = "cosine"
+
+# Shared V3 content classification taxonomy (front matter skips LLM contextualization
+# and can be optionally filtered out during substantive retrieval).
+CONTENT_TYPES: tuple[str, ...] = (
+    "cover",
+    "dedication",
+    "table_of_contents",
+    "heading",
+    "body",
+    "exercise",
+)
+FRONT_MATTER_CONTENT_TYPES: tuple[str, ...] = (
+    "cover",
+    "dedication",
+    "table_of_contents",
+)
 
 
 def resolve_chroma_dir(persist_dir: Path | str | None = None) -> Path:
@@ -34,15 +55,21 @@ def get_chunks_collection(
     persist_dir: Path | str | None = None,
     *,
     client: ClientAPI | None = None,
+    collection_name: str = COLLECTION_NAME,
 ) -> Collection:
-    """Return the cosine-distance `document_chunks` collection with no built-in embedder.
+    """Return a cosine-distance ChromaDB collection with no built-in embedder.
 
     Setting ``embedding_function=None`` guarantees Chroma never downloads or runs
     its default local model; our code always passes OpenAI embeddings explicitly.
+    Supports versioned collections (e.g. ``document_chunks`` and ``document_chunks_v2``)
+    inside the same persistent Chroma directory so V1 and V2 can be compared safely.
     """
+    if not isinstance(collection_name, str) or not collection_name.strip():
+        raise ValueError("collection_name must be a nonblank string")
+
     active_client = client if client is not None else get_chroma_client(persist_dir)
     collection = active_client.get_or_create_collection(
-        name=COLLECTION_NAME,
+        name=collection_name,
         embedding_function=None,
         metadata={"hnsw:space": DISTANCE_SPACE},
     )
@@ -53,7 +80,7 @@ def get_chunks_collection(
         space = (config.get("hnsw") or {}).get("space")
     if space != DISTANCE_SPACE:
         raise ValueError(
-            f"Collection {COLLECTION_NAME!r} is configured with distance space "
+            f"Collection {collection_name!r} is configured with distance space "
             f"{space!r}, expected {DISTANCE_SPACE!r}"
         )
     return collection
