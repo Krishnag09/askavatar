@@ -4,6 +4,7 @@ SHELL := /bin/sh
 UV ?= uv
 PDF ?= $(firstword $(wildcard data/*.pdf))
 PAGES ?= storage/pages.json
+CLEANED_PAGES ?= storage/pages_cleaned.json
 CHUNKS ?= storage/chunks.json
 EMBEDDINGS_DIR ?= storage
 CHROMA_DIR ?= chroma_data
@@ -18,7 +19,7 @@ Q ?=
 HOST ?= 127.0.0.1
 PORT ?= 8000
 
-.PHONY: help setup check test generate-test-pdf serve ingest chunk embed-dry-run embed inspect-embeddings index retrieve pipeline clean-chroma clean
+.PHONY: help setup check test generate-test-pdf serve ingest preprocess chunk embed-dry-run embed inspect-embeddings index retrieve pipeline clean-chroma clean
 
 help: ## Show available targets and configurable variables
 	@echo "AskAvatar Makefile"
@@ -57,6 +58,13 @@ ingest: ## Extract page-level text from PDF into storage/pages.json
 	fi
 	$(UV) run python -m app.ingestion "$(PDF)" --output "$(PAGES)" $(OVERWRITE)
 
+preprocess: ## Clean extracted pages into storage/pages_cleaned.json (optional: PAGE=14)
+	@if [ -n "$(PAGE)" ]; then \
+		$(UV) run python -m app.preprocessing "$(PAGES)" --output "$(CLEANED_PAGES)" --page "$(PAGE)" $(OVERWRITE); \
+	else \
+		$(UV) run python -m app.preprocessing "$(PAGES)" --output "$(CLEANED_PAGES)" $(OVERWRITE); \
+	fi
+
 chunk: ## Split saved pages into overlapping chunks (optional: PAGE=3)
 	@if [ -n "$(PAGE)" ]; then \
 		$(UV) run python -m app.chunking "$(PAGES)" --output "$(CHUNKS)" --chunk-size "$(CHUNK_SIZE)" --overlap "$(OVERLAP)" --page "$(PAGE)" $(OVERWRITE); \
@@ -93,4 +101,4 @@ clean-chroma: ## Remove only the local ChromaDB directory
 	rm -rf "$(CHROMA_DIR)"
 
 clean: clean-chroma ## Remove generated storage artifacts and chroma_data/ (preserves data/ and .gitkeep)
-	rm -f "$(PAGES)" "$(CHUNKS)" "$(EMBEDDINGS_DIR)/embeddings.npy" "$(EMBEDDINGS_DIR)/embeddings_manifest.json"
+	rm -f "$(PAGES)" "$(CLEANED_PAGES)" "$(CHUNKS)" "$(EMBEDDINGS_DIR)/embeddings.npy" "$(EMBEDDINGS_DIR)/embeddings_manifest.json"
