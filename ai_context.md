@@ -56,6 +56,9 @@ Final Grounded Answer
 - **`tests/fixtures/`**: Tiny, license-free synthetic 5-page PDF (`sample_manual.pdf`, explicitly unignored via `!tests/fixtures/*.pdf`) and `eval_questions.json` so anyone can run offline tests immediately.
 
 ### Key Architectural Invariants
+
+For the planned AA-002 ingestion layer, chunks from PDFs, saved HTML and SRT can share a collection and embedding model. Source, project or expert-library membership determines which authorized chunks a search can consider. Relevance to the question determines their ranking. Preserve each chunk's original source locations for citations, including every contributing block when a chunk spans multiple blocks. Page numbers apply to PDFs. Articles use sections and paragraphs, and transcripts use cue timestamps.
+
 - **Single embedding space**: Document chunks and user questions must always use the same model (`app.embeddings.MODEL_NAME = "text-embedding-3-small"`).
 - **No implicit embedder in Chroma**: `embedding_function=None` guarantees Chroma never downloads or silently runs a mismatched local model.
 - **Verified vector alignment**: Saved embeddings are reused only when `chunks.json` SHA-256, `embeddings.npy` SHA-256, model name, and exact row-order `chunk_ids` all match.

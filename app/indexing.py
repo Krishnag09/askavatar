@@ -12,6 +12,12 @@ from chromadb.api.models.Collection import Collection
 from openai import APIError
 
 from app.chunking import ChunkRecord
+from app.sources import (
+    SOURCE_TYPE_HTML,
+    SOURCE_TYPE_PDF,
+    SOURCE_TYPE_SRT,
+    SUPPORTED_SOURCE_TYPES,
+)
 from app.embeddings import (
     MANIFEST_NAME,
     MATRIX_NAME,
@@ -63,33 +69,53 @@ def _compact_json(value: object) -> str:
 
 
 def build_chunk_metadata(chunk: ChunkRecord) -> dict[str, str | int]:
-    """Extract and validate Chroma-compatible metadata for V1 or V2 chunk records.
+    """Extract and validate Chroma-compatible metadata for PDF or multi-format chunks.
 
     ChromaDB metadata values must be scalar primitives (str, int, float, bool) and
-    cannot be None, lists, or dicts. Structured V2 provenance fields (``paragraph_ids``,
-    ``source_pages``, ``paragraph_source_pages``) are stored as compact JSON strings
-    so per-paragraph provenance round-trips losslessly, while optional neighbor IDs
-    (``prev_chunk_id``, ``next_chunk_id``) are omitted when None.
+    cannot be None, lists, or dicts. Structured provenance fields (``locations``,
+    ``block_ids``, ``paragraph_ids``, ``source_pages``, ``paragraph_source_pages``)
+    are stored as compact JSON strings so locations round-trip losslessly, while
+    legacy V1/V2 PDF chunks preserve their exact minimal metadata keys.
     """
     document_name = chunk.get("document_name")
+    source_type = chunk.get("source_type")
     page_number = chunk.get("page_number")
     if not isinstance(document_name, str) or not document_name.strip():
         raise ValueError(f"Chunk {chunk['chunk_id']!r} requires a nonblank document_name")
-    if type(page_number) is not int or page_number < 1:
-        raise ValueError(f"Chunk {chunk['chunk_id']!r} requires a positive integer page_number")
 
     metadata: dict[str, str | int] = {
         "document_name": document_name,
-        "page_number": page_number,
     }
-    for field in ("start_char", "end_char"):
+
+    if source_type is None or source_type == SOURCE_TYPE_PDF:
+        if type(page_number) is not int or page_number < 1:
+            raise ValueError(f"Chunk {chunk['chunk_id']!r} requires a positive integer page_number")
+        metadata["page_number"] = page_number
+    elif source_type in SUPPORTED_SOURCE_TYPES:
+        locations = chunk.get("locations")
+        if not isinstance(locations, list) or not locations or not all(
+            isinstance(loc, dict) for loc in locations
+        ):
+            raise ValueError(
+                f"Chunk {chunk['chunk_id']!r} ({source_type}) requires a nonempty locations list"
+            )
+        if type(page_number) is int and page_number >= 1:
+            metadata["page_number"] = page_number
+    else:
+        raise ValueError(f"Chunk {chunk['chunk_id']!r} has unsupported source_type {source_type!r}")
+
+    for field in ("start_char", "end_char", "chunk_index"):
         value = chunk.get(field)
         if type(value) is int:
             metadata[field] = value
 
-    # Preserve V2/V3 strategy, fallback, content_type, contextual summary, and neighbor links
-    # (used for retrieval-time context window expansion / neighbor expansion and metadata filtering).
+    # Preserve AA-002 shared source identity and citation metadata when present.
     for str_field in (
+        "source_id",
+        "source_type",
+        "title",
+        "canonical_url",
+        "citation",
         "strategy",
         "strategy_version",
         "content_type",
@@ -104,6 +130,38 @@ def build_chunk_metadata(chunk: ChunkRecord) -> dict[str, str | int]:
     if "split_fallback" in chunk:
         fallback = chunk.get("split_fallback")
         metadata["split_fallback"] = fallback if isinstance(fallback, str) and fallback.strip() else "none"
+
+    block_ids = chunk.get("block_ids")
+    if isinstance(block_ids, list) and all(isinstance(bid, str) for bid in block_ids):
+        metadata["block_ids"] = _compact_json(block_ids)
+
+    locations = chunk.get("locations")
+    if isinstance(locations, list) and locations and all(isinstance(loc, dict) for loc in locations):
+        metadata["locations"] = _compact_json(locations)
+        if source_type == SOURCE_TYPE_HTML:
+            sections = [
+                loc["section"]
+                for loc in locations
+                if isinstance(loc.get("section"), str) and loc["section"].strip()
+            ]
+            if sections:
+                metadata["section"] = sections[0]
+        elif source_type == SOURCE_TYPE_SRT:
+            starts = [loc["start_ms"] for loc in locations if type(loc.get("start_ms")) is int]
+            ends = [loc["end_ms"] for loc in locations if type(loc.get("end_ms")) is int]
+            if starts:
+                metadata["start_ms"] = min(starts)
+            if ends:
+                metadata["end_ms"] = max(ends)
+            speakers = sorted(
+                {
+                    loc["speaker"]
+                    for loc in locations
+                    if isinstance(loc.get("speaker"), str) and loc["speaker"].strip()
+                }
+            )
+            if speakers:
+                metadata["speakers"] = _compact_json(speakers)
 
     paragraph_ids = chunk.get("paragraph_ids")
     if isinstance(paragraph_ids, list) and all(isinstance(pid, str) for pid in paragraph_ids):
@@ -202,7 +260,7 @@ def load_or_generate_embeddings(
     return matrix, f"generated with OpenAI ({MODEL_NAME})"
 
 
-def index_chunks(
+def index_chunks_with_stats(
     chunks: Sequence[ChunkRecord],
     embeddings: np.ndarray,
     *,
@@ -210,12 +268,17 @@ def index_chunks(
     collection_name: str = COLLECTION_NAME,
     upsert_batch_size: int = DEFAULT_UPSERT_BATCH_SIZE,
     require_contextual: bool = False,
-) -> tuple[Collection, int]:
+    replace_existing_sources: bool = False,
+) -> tuple[Collection, int, int]:
     """Upsert chunks and aligned embeddings into a named local ChromaDB collection.
 
     Always stores the untouched original ``chunk["text"]`` as the ChromaDB document
     (never ``embedding_text`` or ``contextual_summary``) while preserving
-    ``contextual_summary`` and V2 provenance in metadata.
+    ``contextual_summary`` and source/location provenance in metadata.
+
+    When ``replace_existing_sources=True``, any previously indexed chunks belonging
+    to the same ``source_id`` that are absent from ``chunks`` are deleted after the
+    new chunks are upserted, leaving no stale chunks behind.
     """
     if not chunks:
         raise ValueError("Cannot index an empty sequence of chunks")
@@ -238,6 +301,7 @@ def index_chunks(
     documents: list[str] = []
     metadatas: list[dict[str, str | int]] = []
     seen_ids: set[str] = set()
+    incoming_by_source: dict[str, set[str]] = {}
     for chunk in chunks:
         chunk_id = chunk["chunk_id"]
         if chunk_id in seen_ids:
@@ -245,7 +309,11 @@ def index_chunks(
         seen_ids.add(chunk_id)
         ids.append(chunk_id)
         documents.append(chunk["text"])
-        metadatas.append(build_chunk_metadata(chunk))
+        meta = build_chunk_metadata(chunk)
+        metadatas.append(meta)
+        source_id = meta.get("source_id")
+        if isinstance(source_id, str) and source_id:
+            incoming_by_source.setdefault(source_id, set()).add(chunk_id)
 
     client = get_chroma_client(persist_dir)
     collection = get_chunks_collection(client=client, collection_name=collection_name)
@@ -260,7 +328,43 @@ def index_chunks(
             metadatas=metadatas[start:end],
         )
 
-    return collection, len(chunks)
+    deleted_stale_count = 0
+    if replace_existing_sources and incoming_by_source:
+        stale_ids: list[str] = []
+        for source_id, incoming_ids in incoming_by_source.items():
+            existing = collection.get(where={"source_id": source_id}, include=[])
+            for existing_id in existing.get("ids") or []:
+                if existing_id not in incoming_ids:
+                    stale_ids.append(existing_id)
+        for start in range(0, len(stale_ids), step):
+            end = min(start + step, len(stale_ids))
+            collection.delete(ids=stale_ids[start:end])
+        deleted_stale_count = len(stale_ids)
+
+    return collection, len(chunks), deleted_stale_count
+
+
+def index_chunks(
+    chunks: Sequence[ChunkRecord],
+    embeddings: np.ndarray,
+    *,
+    persist_dir: Path | str | None = None,
+    collection_name: str = COLLECTION_NAME,
+    upsert_batch_size: int = DEFAULT_UPSERT_BATCH_SIZE,
+    require_contextual: bool = False,
+    replace_existing_sources: bool = False,
+) -> tuple[Collection, int]:
+    """Upsert chunks and aligned embeddings into a named local ChromaDB collection."""
+    collection, upserted_count, _ = index_chunks_with_stats(
+        chunks,
+        embeddings,
+        persist_dir=persist_dir,
+        collection_name=collection_name,
+        upsert_batch_size=upsert_batch_size,
+        require_contextual=require_contextual,
+        replace_existing_sources=replace_existing_sources,
+    )
+    return collection, upserted_count
 
 
 def print_index_summary(

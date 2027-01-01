@@ -1,0 +1,11 @@
+1
+00:00:04,000 --> 00:00:08,000
+Maya: This is the Ridgeview greenhouse demo.
+
+2
+00:03:12,000 --> 00:03:19,500
+Maya: Hold the blue calibration button for 11 seconds.
+
+3
+00:03:19,500 --> 00:03:26,000
+Maya: Release it only after the amber light blinks twice.
