@@ -2,20 +2,36 @@
 
 import json
 from pathlib import Path
+import subprocess
+import sys
 from unittest.mock import patch
 
 import chromadb
 import numpy as np
 import pytest
 
-from app.chunking import ChunkRecord, chunk_pages
+from app.chunking import ChunkRecord, chunk_pages, chunk_pages_recursive
 from app.cli import write_json
-from app.embeddings import MANIFEST_NAME, MATRIX_NAME, load_chunks, load_saved, save_embeddings
-from app.indexing import index_chunks, load_or_generate_embeddings
+from app.embeddings import (
+    MANIFEST_NAME,
+    MATRIX_NAME,
+    load_chunks,
+    load_saved,
+    save_embeddings,
+    try_load_cached_embeddings,
+)
+from app.indexing import (
+    build_chunk_metadata,
+    index_chunks,
+    load_or_generate_embeddings,
+    load_or_generate_embeddings_with_stats,
+)
 from app.ingestion import extract_pdf_text
+from app.preprocessing import preprocess_pages
 from app.retrieval import query_chunks, retrieve_chunks
 from app.vector_store import (
     COLLECTION_NAME,
+    COLLECTION_NAME_V2,
     PROJECT_ROOT,
     get_chunks_collection,
     resolve_chroma_dir,
@@ -193,3 +209,173 @@ def test_non_cosine_collection_is_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="expected 'cosine'"):
         get_chunks_collection(bad_dir)
+
+
+def test_v2_metadata_preservation_separate_collections_and_retrieval_isolation(
+    tmp_path: Path,
+) -> None:
+    raw_pages = extract_pdf_text(SAMPLE_PDF)
+    cleaned_pages = preprocess_pages(raw_pages).pages
+
+    v1_chunks = chunk_pages(raw_pages, chunk_size=800, overlap=150)
+    v2_chunks = chunk_pages_recursive(cleaned_pages, chunk_size=500, overlap=0)
+    assert len(v1_chunks) != len(v2_chunks)
+
+    v1_vectors = _deterministic_vectors(v1_chunks)
+    v2_vectors = _deterministic_vectors(v2_chunks)
+    chroma_dir = tmp_path / "chroma_versioned"
+
+    # Index V1 into default collection and V2 into separate versioned collection.
+    v1_col, v1_upserted = index_chunks(v1_chunks, v1_vectors, persist_dir=chroma_dir)
+    v2_col, v2_upserted = index_chunks(
+        v2_chunks,
+        v2_vectors,
+        persist_dir=chroma_dir,
+        collection_name=COLLECTION_NAME_V2,
+    )
+
+    assert v1_col.name == COLLECTION_NAME
+    assert v2_col.name == COLLECTION_NAME_V2
+    assert v1_upserted == len(v1_chunks)
+    assert v2_upserted == len(v2_chunks)
+    assert v1_col.count() == len(v1_chunks)
+    assert v2_col.count() == len(v2_chunks)
+
+    # Re-indexing V2 is idempotent and leaves V1 completely untouched.
+    v2_col_again, _ = index_chunks(
+        v2_chunks,
+        v2_vectors,
+        persist_dir=chroma_dir,
+        collection_name=COLLECTION_NAME_V2,
+    )
+    assert v2_col_again.count() == len(v2_chunks)
+    assert get_chunks_collection(chroma_dir, collection_name=COLLECTION_NAME).count() == len(v1_chunks)
+
+    # Verify V2 Chroma metadata preserves paragraph provenance and neighbor links losslessly.
+    reopened_v2 = get_chunks_collection(chroma_dir, collection_name=COLLECTION_NAME_V2)
+    assert reopened_v2.metadata["hnsw:space"] == "cosine"
+    first_chunk = v2_chunks[0]
+    second_chunk = v2_chunks[1]
+    stored = reopened_v2.get(
+        ids=[first_chunk["chunk_id"], second_chunk["chunk_id"]],
+        include=["metadatas", "documents"],
+    )
+    meta_by_id = dict(zip(stored["ids"], stored["metadatas"], strict=True))
+
+    first_meta = meta_by_id[first_chunk["chunk_id"]]
+    second_meta = meta_by_id[second_chunk["chunk_id"]]
+    assert first_meta["strategy"] == "recursive"
+    assert first_meta["strategy_version"] == "v2"
+    assert first_meta["split_fallback"] == "none"
+    assert json.loads(first_meta["paragraph_ids"]) == first_chunk["paragraph_ids"]
+    assert first_meta["paragraph_count"] == len(first_chunk["paragraph_ids"])
+    assert json.loads(first_meta["source_pages"]) == first_chunk["source_pages"]
+    assert json.loads(first_meta["paragraph_source_pages"]) == first_chunk["paragraph_source_pages"]
+    assert "prev_chunk_id" not in first_meta  # None omitted for Chroma compatibility
+    assert first_meta["next_chunk_id"] == second_chunk["chunk_id"]
+    assert second_meta["prev_chunk_id"] == first_chunk["chunk_id"]
+
+    # V1 metadata stays minimal without V2-only keys.
+    v1_meta = build_chunk_metadata(v1_chunks[0])
+    assert set(v1_meta.keys()) == {"document_name", "page_number", "start_char", "end_char"}
+
+    # Identical query vector retrieves cleanly from either collection independently.
+    query_vec = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    v1_matches = query_chunks(query_vec, top_k=2, persist_dir=chroma_dir)
+    v2_matches = query_chunks(
+        query_vec,
+        top_k=2,
+        persist_dir=chroma_dir,
+        collection_name=COLLECTION_NAME_V2,
+    )
+    assert v1_matches[0]["chunk_id"] in {c["chunk_id"] for c in v1_chunks}
+    assert v2_matches[0]["chunk_id"] in {c["chunk_id"] for c in v2_chunks}
+    assert v1_matches[0]["chunk_id"] != v2_matches[0]["chunk_id"]
+    assert v2_matches[0]["metadata"]["strategy_version"] == "v2"
+
+
+def test_versioned_embeddings_cache_reuse_and_cli_indexing_and_retrieval(
+    tmp_path: Path,
+) -> None:
+    raw_pages = extract_pdf_text(SAMPLE_PDF)
+    cleaned_pages = preprocess_pages(raw_pages).pages
+    v2_chunks = chunk_pages_recursive(cleaned_pages, chunk_size=800, overlap=0)
+
+    chunks_path = tmp_path / "chunks_v2.json"
+    v2_embed_dir = tmp_path / "storage" / "v2"
+    chroma_dir = tmp_path / "chroma_cli"
+    write_json(chunks_path, v2_chunks, source=SAMPLE_PDF, overwrite=True)
+
+    loaded_chunks, chunks_hash = load_chunks(chunks_path)
+    chunk_ids = [c["chunk_id"] for c in loaded_chunks]
+    vectors = _deterministic_vectors(loaded_chunks)
+    save_embeddings(v2_embed_dir, chunks_path, vectors, chunk_ids, chunks_hash, overwrite=False)
+
+    # 1. Verified cache reuse returns matrix with zero API tokens.
+    cached, mismatch = try_load_cached_embeddings(v2_embed_dir, chunk_ids, chunks_hash)
+    assert mismatch is None
+    assert cached is not None and np.allclose(cached, vectors)
+
+    with patch("app.indexing.embed_chunks_with_usage") as mock_embed:
+        load_result = load_or_generate_embeddings_with_stats(loaded_chunks, chunks_hash, v2_embed_dir)
+        assert not mock_embed.called
+        assert load_result.reused_count == len(loaded_chunks)
+        assert load_result.generated_count == 0
+        assert load_result.api_tokens_used == 0
+
+    # 2. Embeddings CLI reuses verified storage/v2/ cache without calling OpenAI.
+    embed_cli = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "app.embeddings",
+            str(chunks_path),
+            "--output-dir",
+            str(v2_embed_dir),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert embed_cli.returncode == 0, embed_cli.stderr
+    assert f"Embeddings generated: 0 | reused: {len(loaded_chunks)}" in embed_cli.stdout
+    assert "API token usage: 0" in embed_cli.stdout
+    assert "Reused verified cached embeddings" in embed_cli.stdout
+
+    # 3. Indexing CLI indexes into document_chunks_v2 reusing cached vectors and prints observability.
+    index_cli = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "app.indexing",
+            str(chunks_path),
+            "--embeddings-dir",
+            str(v2_embed_dir),
+            "--chroma-dir",
+            str(chroma_dir),
+            "--collection",
+            COLLECTION_NAME_V2,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert index_cli.returncode == 0, index_cli.stderr
+    assert f"Collection: {COLLECTION_NAME_V2} (distance: cosine)" in index_cli.stdout
+    assert f"Embeddings generated: 0 | reused: {len(loaded_chunks)}" in index_cli.stdout
+    assert "API token usage: 0" in index_cli.stdout
+    assert f"Collection count: {len(loaded_chunks)}" in index_cli.stdout
+
+    # 4. Retrieval CLI accepts --collection and fails cleanly when querying an empty default collection.
+    empty_v1_cli = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "app.retrieval",
+            "What is the water boiling time?",
+            "--chroma-dir",
+            str(chroma_dir),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert empty_v1_cli.returncode != 0
+    assert "Collection 'document_chunks' is empty" in empty_v1_cli.stderr

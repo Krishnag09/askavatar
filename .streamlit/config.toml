@@ -1,0 +1,11 @@
+[theme]
+paddingTop = "1rem"
+paddingBottom = "1rem"
+
+[theme.sidebar]
+paddingTop = "0.75rem"
+paddingBottom = "1rem"
+
+[theme.light]
+
+[theme.dark]

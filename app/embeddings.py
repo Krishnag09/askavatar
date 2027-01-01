@@ -1,6 +1,7 @@
 """Embed saved chunk text with OpenAI or inspect an individual chunk."""
 
 import argparse
+from dataclasses import dataclass
 import json
 import os
 from collections.abc import Iterator, Sequence
@@ -16,13 +17,29 @@ from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 
 from app.chunking import ChunkRecord
 from app.cli import write_json
+from app.vector_store import CONTENT_TYPES, FRONT_MATTER_CONTENT_TYPES
 
 MODEL_NAME = "text-embedding-3-small"
+EXPECTED_EMBEDDING_DIMENSION = 1536
 MAX_INPUT_TOKENS = 8192
 MAX_REQUEST_TOKENS = 300_000
 MAX_BATCH_SIZE = 2048
 MATRIX_NAME = "embeddings.npy"
 MANIFEST_NAME = "embeddings_manifest.json"
+TEXT_FIELD_AUTO = "auto"
+TEXT_FIELD_ORIGINAL = "text"
+TEXT_FIELD_EMBEDDING = "embedding_text"
+
+
+@dataclass(frozen=True)
+class EmbeddingRunSummary:
+    """Observability metrics for an embedding generation or cache-reuse run."""
+
+    generated_count: int
+    reused_count: int
+    embedding_dimension: int
+    api_tokens_used: int
+    estimated_tokens: int
 
 
 def load_chunks(path: Path) -> tuple[list[ChunkRecord], str]:
@@ -83,7 +100,8 @@ def validate_matrix(matrix: np.ndarray, rows: int, dimension: int) -> None:
         raise ValueError("Embedding matrix must contain only finite floating-point values")
 
 
-def request_embeddings(client: OpenAI, texts: list[str]) -> np.ndarray:
+def request_embeddings_with_usage(client: OpenAI, texts: list[str]) -> tuple[np.ndarray, int]:
+    """Request embeddings from OpenAI and return ``(float32_matrix, api_tokens_used)``."""
     response = client.embeddings.create(model=MODEL_NAME, input=texts, encoding_format="float")
     rows = [None] * len(texts)
     for item in response.data:
@@ -99,6 +117,18 @@ def request_embeddings(client: OpenAI, texts: list[str]) -> np.ndarray:
         raise ValueError("OpenAI returned inconsistent or invalid embedding vectors") from exc
     dimension = matrix.shape[1] if matrix.ndim == 2 else 0
     validate_matrix(matrix, len(texts), dimension)
+
+    usage = getattr(response, "usage", None)
+    raw_tokens = getattr(usage, "total_tokens", None)
+    if raw_tokens is None:
+        raw_tokens = getattr(usage, "prompt_tokens", None)
+    tokens_used = int(raw_tokens) if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool) else 0
+    return matrix, tokens_used
+
+
+def request_embeddings(client: OpenAI, texts: list[str]) -> np.ndarray:
+    """Request embeddings from OpenAI and return the validated float32 matrix."""
+    matrix, _ = request_embeddings_with_usage(client, texts)
     return matrix
 
 
@@ -123,14 +153,119 @@ def format_openai_error(exc: APIError) -> str:
     return "OpenAI could not complete the embedding request."
 
 
-def embed_batches(chunks: Sequence[ChunkRecord], batches: Sequence[tuple[int, int]]) -> np.ndarray:
-    """Request embeddings from OpenAI for precomputed batch index ranges."""
+def validate_contextualized_chunks(chunks: Sequence[ChunkRecord]) -> None:
+    """Reject incomplete V3 contextualization before embedding or full indexing.
+
+    Rules:
+    - Front matter chunks (``cover``, ``dedication``, ``table_of_contents``) skip
+      LLM summary generation and must use original ``text`` as ``embedding_text``.
+    - All other chunks (``body``, ``heading``, ``exercise``, or untyped V3 chunks)
+      must carry both a nonblank ``contextual_summary`` and a nonblank
+      ``embedding_text`` that preserves the original chunk ``text`` verbatim.
+    """
+    invalid: list[str] = []
+    skipped_types = set(FRONT_MATTER_CONTENT_TYPES)
+    valid_types = set(CONTENT_TYPES)
+
+    for chunk in chunks:
+        chunk_id = chunk["chunk_id"]
+        original_text = chunk["text"]
+        content_type = chunk.get("content_type")
+        summary = chunk.get("contextual_summary")
+        embedding_text = chunk.get("embedding_text")
+
+        if content_type is not None and (
+            not isinstance(content_type, str) or content_type not in valid_types
+        ):
+            invalid.append(chunk_id)
+            continue
+
+        if content_type in skipped_types:
+            # Front matter intentionally skips summary generation; embedding_text == original text.
+            if (
+                (summary is not None and not isinstance(summary, str))
+                or not isinstance(embedding_text, str)
+                or embedding_text != original_text
+            ):
+                invalid.append(chunk_id)
+            continue
+
+        if (
+            not isinstance(summary, str)
+            or not summary.strip()
+            or not isinstance(embedding_text, str)
+            or not embedding_text.strip()
+            or original_text not in embedding_text
+        ):
+            invalid.append(chunk_id)
+
+    if invalid:
+        sample = ", ".join(repr(cid) for cid in invalid[:3])
+        raise ValueError(
+            f"Incomplete contextualization: {len(invalid)} of {len(chunks)} chunk(s) "
+            f"are missing valid contextual_summary/embedding_text (e.g., {sample}). "
+            "Complete contextual summary generation before embedding or indexing V3."
+        )
+
+
+def resolve_text_field(
+    chunks: Sequence[ChunkRecord],
+    text_field: str = TEXT_FIELD_AUTO,
+) -> str:
+    """Resolve which text field to embed (``text`` for V1/V2, ``embedding_text`` for V3).
+
+    In ``auto`` mode, any chunk containing ``contextual_summary``, ``embedding_text``,
+    or ``content_type`` activates V3 validation across the entire file so partially
+    contextualized inputs are rejected rather than silently embedded with raw text.
+    """
+    if text_field == TEXT_FIELD_ORIGINAL:
+        return TEXT_FIELD_ORIGINAL
+    if text_field == TEXT_FIELD_EMBEDDING:
+        validate_contextualized_chunks(chunks)
+        return TEXT_FIELD_EMBEDDING
+    if text_field == TEXT_FIELD_AUTO:
+        has_contextual_fields = any(
+            "contextual_summary" in chunk
+            or "embedding_text" in chunk
+            or "content_type" in chunk
+            for chunk in chunks
+        )
+        if has_contextual_fields:
+            validate_contextualized_chunks(chunks)
+            return TEXT_FIELD_EMBEDDING
+        return TEXT_FIELD_ORIGINAL
+    raise ValueError(f"Unsupported text_field {text_field!r}")
+
+
+def get_chunk_embedding_text(
+    chunk: ChunkRecord,
+    text_field: str = TEXT_FIELD_ORIGINAL,
+) -> str:
+    """Extract the embedding input string from a chunk according to ``text_field``."""
+    if text_field == TEXT_FIELD_EMBEDDING:
+        value = chunk.get("embedding_text")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Chunk {chunk['chunk_id']!r} requires nonblank embedding_text")
+        return value
+    return chunk["text"]
+
+
+def embed_batches_with_usage(
+    chunks: Sequence[ChunkRecord],
+    batches: Sequence[tuple[int, int]],
+    *,
+    text_field: str = TEXT_FIELD_ORIGINAL,
+) -> tuple[np.ndarray, int]:
+    """Request embeddings for precomputed batch ranges and report total API tokens."""
     if not chunks:
         raise ValueError("Cannot embed an empty list of chunks")
     matrix = None
+    total_tokens = 0
     with api_client() as client:
         for start, end in batches:
-            batch = request_embeddings(client, [chunk["text"] for chunk in chunks[start:end]])
+            batch_texts = [get_chunk_embedding_text(chunk, text_field) for chunk in chunks[start:end]]
+            batch, batch_tokens = request_embeddings_with_usage(client, batch_texts)
+            total_tokens += batch_tokens
             if matrix is None:
                 matrix = np.empty((len(chunks), batch.shape[1]), dtype=batch.dtype)
             validate_matrix(batch, end - start, matrix.shape[1])
@@ -138,18 +273,48 @@ def embed_batches(chunks: Sequence[ChunkRecord], batches: Sequence[tuple[int, in
     if matrix is None:
         raise ValueError("No embedding batches were produced")
     validate_matrix(matrix, len(chunks), matrix.shape[1])
+    return matrix, total_tokens
+
+
+def embed_batches(
+    chunks: Sequence[ChunkRecord],
+    batches: Sequence[tuple[int, int]],
+    *,
+    text_field: str = TEXT_FIELD_ORIGINAL,
+) -> np.ndarray:
+    """Request embeddings from OpenAI for precomputed batch index ranges."""
+    matrix, _ = embed_batches_with_usage(chunks, batches, text_field=text_field)
     return matrix
 
 
-def embed_chunks(chunks: Sequence[ChunkRecord], batch_size: int = 128) -> np.ndarray:
-    """Validate chunk token lengths and embed chunks with MODEL_NAME."""
+def embed_chunks_with_usage(
+    chunks: Sequence[ChunkRecord],
+    batch_size: int = 128,
+    *,
+    text_field: str = TEXT_FIELD_ORIGINAL,
+) -> tuple[np.ndarray, int]:
+    """Validate chunk token lengths, embed with MODEL_NAME, and return ``(matrix, tokens)``."""
     if not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise ValueError(f"batch_size must be between 1 and {MAX_BATCH_SIZE}")
     if not chunks:
         raise ValueError("Cannot embed an empty list of chunks")
-    counts = count_tokens([(f"Chunk {chunk['chunk_id']!r}", chunk["text"]) for chunk in chunks])
+    resolved_field = resolve_text_field(chunks, text_field)
+    counts = count_tokens(
+        [(f"Chunk {chunk['chunk_id']!r}", get_chunk_embedding_text(chunk, resolved_field)) for chunk in chunks]
+    )
     batches = list(batch_ranges(counts, batch_size))
-    return embed_batches(chunks, batches)
+    return embed_batches_with_usage(chunks, batches, text_field=resolved_field)
+
+
+def embed_chunks(
+    chunks: Sequence[ChunkRecord],
+    batch_size: int = 128,
+    *,
+    text_field: str = TEXT_FIELD_ORIGINAL,
+) -> np.ndarray:
+    """Validate chunk token lengths and embed chunks with MODEL_NAME."""
+    matrix, _ = embed_chunks_with_usage(chunks, batch_size=batch_size, text_field=text_field)
+    return matrix
 
 
 def embed_question(question: str) -> np.ndarray:
@@ -162,16 +327,58 @@ def embed_question(question: str) -> np.ndarray:
     return vectors[0]
 
 
-def print_summary(matrix: np.ndarray, started: float) -> None:
+def print_summary(
+    matrix: np.ndarray,
+    started: float,
+    *,
+    generated_count: int | None = None,
+    reused_count: int | None = None,
+    api_tokens_used: int | None = None,
+) -> None:
+    """Print embedding matrix diagnostics, cache-reuse counts, token usage, and timing."""
     norms = np.linalg.norm(matrix.astype(np.float64), axis=1)
-    print(f"Chunk count: {matrix.shape[0]}")
+    print(f"Chunk count: {matrix.shape[0]:,}")
+    if generated_count is not None and reused_count is not None:
+        print(f"Embeddings generated: {generated_count:,} | reused: {reused_count:,}")
+    print(f"Embedding dimension: {matrix.shape[1]}")
     print(f"Matrix shape: {matrix.shape}")
     print(f"Matrix dtype: {matrix.dtype}")
     print(f"Vector L2 norms (min / mean / max): {norms.min():.8f} / {norms.mean():.8f} / {norms.max():.8f}")
-    print(f"Elapsed time: {perf_counter() - started:.2f}s")
+    if api_tokens_used is not None:
+        print(f"API token usage: {api_tokens_used:,}")
+    print(f"Processing duration: {perf_counter() - started:.2f}s")
 
 
-def load_saved(output_dir: Path, chunk_ids: list[str], chunks_hash: str) -> np.ndarray:
+def try_load_cached_embeddings(
+    output_dir: Path,
+    chunk_ids: list[str],
+    chunks_hash: str,
+    *,
+    text_field: str = TEXT_FIELD_ORIGINAL,
+) -> tuple[np.ndarray | None, str | None]:
+    """Load and verify cached embeddings in ``output_dir`` if the output pair exists.
+
+    Returns ``(matrix, None)`` on verified cache hit, ``(None, None)`` when no
+    cached pair is present, or ``(None, reason)`` if files exist but fail integrity
+    or chunk-alignment checks.
+    """
+    matrix_path = output_dir / MATRIX_NAME
+    manifest_path = output_dir / MANIFEST_NAME
+    if not (matrix_path.is_file() and manifest_path.is_file()):
+        return None, None
+    try:
+        return load_saved(output_dir, chunk_ids, chunks_hash, text_field=text_field), None
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return None, str(exc)
+
+
+def load_saved(
+    output_dir: Path,
+    chunk_ids: list[str],
+    chunks_hash: str,
+    *,
+    text_field: str = TEXT_FIELD_ORIGINAL,
+) -> np.ndarray:
     with (output_dir / MANIFEST_NAME).open(encoding="utf-8") as source:
         manifest = json.load(source)
     if not isinstance(manifest, dict):
@@ -179,6 +386,12 @@ def load_saved(output_dir: Path, chunk_ids: list[str], chunks_hash: str) -> np.n
     if manifest.get("model") != MODEL_NAME:
         raise ValueError(
             f"Manifest model {manifest.get('model')!r} does not match expected model {MODEL_NAME!r}"
+        )
+    # Older V1/V2 manifests omit text_field and implicitly embedded original "text".
+    manifest_text_field = manifest.get("text_field", TEXT_FIELD_ORIGINAL)
+    if manifest_text_field != text_field:
+        raise ValueError(
+            f"Manifest text_field {manifest_text_field!r} does not match expected {text_field!r}"
         )
     if manifest.get("input_chunks_sha256") != chunks_hash:
         raise ValueError("Chunks file SHA-256 does not match the embedding manifest")
@@ -213,7 +426,7 @@ def check_output_paths(output_dir: Path, source: Path, overwrite: bool) -> None:
 
 def save_embeddings(
     output_dir: Path, source: Path, matrix: np.ndarray, chunk_ids: list[str],
-    chunks_hash: str, overwrite: bool,
+    chunks_hash: str, overwrite: bool, *, text_field: str = TEXT_FIELD_ORIGINAL,
 ) -> np.ndarray:
     import fcntl
 
@@ -227,6 +440,7 @@ def save_embeddings(
         manifest = {
             "chunk_ids": chunk_ids,
             "model": MODEL_NAME,
+            "text_field": text_field,
             "embedding_dimension": matrix.shape[1],
             "input_chunks_sha256": chunks_hash,
             "created_at": datetime.now(UTC).isoformat(),
@@ -244,7 +458,7 @@ def save_embeddings(
                     raise ValueError("Chunks file changed while embeddings were being generated")
             matrix_path.replace(output_dir / MATRIX_NAME)
             (staging / MANIFEST_NAME).replace(output_dir / MANIFEST_NAME)
-            return load_saved(output_dir, chunk_ids, chunks_hash)
+            return load_saved(output_dir, chunk_ids, chunks_hash, text_field=text_field)
         finally:
             os.close(directory_fd)
 
@@ -280,6 +494,7 @@ def inspect_single(chunk: ChunkRecord, questions: list[str]) -> None:
 def run(args: argparse.Namespace, started: float) -> None:
     source = args.chunks_path.expanduser()
     chunks, chunks_hash = load_chunks(source)
+    resolved_text_field = resolve_text_field(chunks, getattr(args, "text_field", TEXT_FIELD_AUTO))
     chunk_ids = [chunk["chunk_id"] for chunk in chunks]
     selected = None
     if args.chunk_id is not None:
@@ -294,7 +509,7 @@ def run(args: argparse.Namespace, started: float) -> None:
 
     output_dir = args.output_dir.expanduser()
     if args.inspect:
-        matrix = load_saved(output_dir, chunk_ids, chunks_hash)
+        matrix = load_saved(output_dir, chunk_ids, chunks_hash, text_field=resolved_text_field)
         print_summary(matrix, started)
         if selected is not None:
             chunk = chunks[selected]
@@ -306,8 +521,43 @@ def run(args: argparse.Namespace, started: float) -> None:
             print(f"First 10 values: {matrix[selected, :10]}")
         return
 
-    counts = count_tokens([(f"Chunk {chunk['chunk_id']!r}", chunk["text"]) for chunk in chunks])
+    # Reuse verified cached embeddings before token counting or API calls when
+    # running normal batch embedding without --overwrite, keeping cache hits offline.
+    if not args.dry_run and not args.overwrite:
+        cached, mismatch = try_load_cached_embeddings(
+            output_dir,
+            chunk_ids,
+            chunks_hash,
+            text_field=resolved_text_field,
+        )
+        if cached is not None:
+            print(f"Embedding input field: {resolved_text_field}")
+            print_summary(
+                cached,
+                started,
+                generated_count=0,
+                reused_count=len(chunks),
+                api_tokens_used=0,
+            )
+            print(
+                f"Reused verified cached embeddings from {output_dir / MATRIX_NAME} "
+                f"and {output_dir / MANIFEST_NAME}"
+            )
+            return
+        if mismatch is not None:
+            raise FileExistsError(
+                f"Cached embeddings in {output_dir} failed verification ({mismatch}). "
+                "Use --overwrite to regenerate."
+            )
+
+    counts = count_tokens(
+        [
+            (f"Chunk {chunk['chunk_id']!r}", get_chunk_embedding_text(chunk, resolved_text_field))
+            for chunk in chunks
+        ]
+    )
     batches = list(batch_ranges(counts, args.batch_size))
+    print(f"Embedding input field: {resolved_text_field}", flush=True)
     print(f"Chunk count: {len(chunks):,}", flush=True)
     print(f"Estimated input tokens: {sum(counts):,}", flush=True)
     print(f"Planned requests: {len(batches):,}", flush=True)
@@ -316,9 +566,27 @@ def run(args: argparse.Namespace, started: float) -> None:
         return
 
     check_output_paths(output_dir, source, args.overwrite)
-    matrix = embed_batches(chunks, batches)
-    saved = save_embeddings(output_dir, source, matrix, chunk_ids, chunks_hash, args.overwrite)
-    print_summary(saved, started)
+    matrix, api_tokens_used = embed_batches_with_usage(
+        chunks,
+        batches,
+        text_field=resolved_text_field,
+    )
+    saved = save_embeddings(
+        output_dir,
+        source,
+        matrix,
+        chunk_ids,
+        chunks_hash,
+        args.overwrite,
+        text_field=resolved_text_field,
+    )
+    print_summary(
+        saved,
+        started,
+        generated_count=len(chunks),
+        reused_count=0,
+        api_tokens_used=api_tokens_used,
+    )
     print(f"Saved and verified {output_dir / MATRIX_NAME} and {output_dir / MANIFEST_NAME}")
 
 
@@ -327,6 +595,15 @@ def main() -> None:
     parser.add_argument("chunks_path", type=Path, help="Path to saved chunk records (JSON)")
     parser.add_argument("--output-dir", type=Path, default=Path("storage"), help="Vector directory (default: storage)")
     parser.add_argument("--batch-size", type=int, default=128, help="Maximum chunks per API request (default: 128)")
+    parser.add_argument(
+        "--text-field",
+        choices=(TEXT_FIELD_AUTO, TEXT_FIELD_ORIGINAL, TEXT_FIELD_EMBEDDING),
+        default=TEXT_FIELD_AUTO,
+        help=(
+            "Chunk field to embed: 'auto' (uses embedding_text for V3 contextualized chunks, "
+            "text for V1/V2), 'text', or 'embedding_text' (default: auto)"
+        ),
+    )
     parser.add_argument("--overwrite", action="store_true", help="Replace existing embedding outputs")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="Validate inputs and estimate tokens without API calls")

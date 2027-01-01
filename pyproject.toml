@@ -7,9 +7,11 @@ requires-python = ">=3.12"
 dependencies = [
     "chromadb",
     "fastapi",
+    "google-genai",
     "numpy",
     "openai",
     "pymupdf",
+    "streamlit",
     "tiktoken",
     "uvicorn[standard]",
 ]
