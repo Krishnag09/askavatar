@@ -24,3 +24,4 @@ htmlcov/
 storage/*
 !storage/.gitkeep
 chroma_data/
+.DS_Store
