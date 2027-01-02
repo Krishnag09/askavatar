@@ -15,7 +15,7 @@ The project started as a Python retrieval-augmented generation pipeline with Fas
 
 | Stage | Reported modules under `app/` | What to trace |
 |---|---|---|
-| Extraction and chunking | `ingestion.py`, `chunking.py` | Page text, boundaries, character offsets and stable IDs |
+| Extraction and chunking | `sources.py`, `ingestion.py`, `chunking.py` | Shared text blocks, PDF/HTML/SRT adapters, boundaries, character offsets and stable IDs |
 | Embedding and storage | `embeddings.py`, `indexing.py`, `vector_store.py` | Model, dimensions, upserts, collection and metadata |
 | Search and answers | `retrieval.py`, `answer_generation.py` | Candidate selection, ranking, context and citations |
 | Entry points | `cli.py`, `main.py` | Actual commands, API and configuration |
@@ -25,7 +25,7 @@ The early PDF index used PyMuPDF, OpenAI `text-embedding-3-small` (1,536 dimensi
 
 ## Recommended next work · AA-002
 
-**Open at handoff.** Support a saved blog post, a book and a video transcript. First trace an existing PDF from extraction to a displayed citation. Reuse any suitable source or chunk types already present. Introduce a small shared representation only where format-specific assumptions leak into the pipeline.
+**In progress · ingestion, chunking, indexing, and retrieval verified offline; grounded answer generation still open.** Support a saved blog post, a book and a video transcript. First trace an existing PDF from extraction to a displayed citation. Reuse any suitable source or chunk types already present. Introduce a small shared representation only where format-specific assumptions leak into the pipeline.
 
 | First supported input | Preserve | Citation example |
 |---|---|---|
@@ -34,6 +34,10 @@ The early PDF index used PyMuPDF, OpenAI `text-embedding-3-small` (1,536 dimensi
 | Timed SRT transcript | Cue order, time range, speaker when present | Talk title, 03:12–03:39 |
 
 The three formats above are a proposed first slice. Raw video transcription, dynamic web scraping, OCR and EPUB can be scoped separately.
+
+Use one collection for PDF, HTML and SRT chunks in the same search scope. Embed them with the same model and rank them by relevance to the question. Sources in that collection can cover unrelated topics. When a question is scoped to a particular source, project or expert library, restrict retrieval to the authorized sources in that scope.
+
+Keep each source in its original format. The source type determines how to display the citation. PDF citations use pages and character spans, HTML citations use sections and paragraphs, and SRT citations use cue timestamps.
 
 A separate prototype called `AskAvatar_AA002.zip` was prepared outside the repo. Its offline tests checked extraction, locations, span handling and bad subtitles. Application integration and end-to-end answers remain unverified. The prototype is optional. Check for existing work before importing anything.
 
@@ -46,6 +50,15 @@ A separate prototype called `AskAvatar_AA002.zip` was prepared outside the repo.
 5. Ask one question per source with a unique answer. Verify retrieval, answer text and the page, section or timestamp independently. Run a question with no supporting evidence and check the response acknowledges the gap.
 
 **Acceptance** — a customer can add each source and get an answer grounded in a fact from it with a verifiable citation. An extraction-only demo leaves this ticket open.
+
+### Verified AA-002 shared ingestion layer (offline, December 31, 2026)
+
+- **Shared model & adapters** — `app/sources.py` defines `SourceDocument`, ordered `TextBlock`, typed locations (`PdfLocation`, `HtmlLocation`, `SrtLocation`), deterministic content-independent `source_id`, citation formatting, and stdlib adapters for saved HTML (`.html`/`.htm`) and timed SRT (`.srt`). `app/ingestion.py` adapts `extract_pdf_text` into `extract_pdf_source`, exposes unified `extract_source` and `ingest_source` entry points, and preserves existing PDF CLI output and `PageTextRecord` compatibility.
+- **Chunking, embeddings, indexing, and retrieval** — `app/chunking.py` adds `chunk_source_document` (preserving PDF pages, HTML sections, SRT pause boundaries, and every contributing location on multi-block chunks) while leaving V1/V2 PDF chunk IDs and offsets intact. `app/embeddings.py`, `app/indexing.py`, and `app/retrieval.py` carry structured `locations`, `citation`, `source_id`, `source_type`, `title`, and `canonical_url` without requiring `page_number` on HTML/SRT chunks, and `index_chunks(..., replace_existing_sources=True)` removes stale chunks for a replaced `source_id`.
+- **Offline verification (`uv run pytest -q` · 89 passed)** — synthetic fixtures `tests/fixtures/sample_manual.pdf`, `tests/fixtures/rain-garden.html`, and `tests/fixtures/greenhouse-demo.srt` in `tests/test_multiformat_ingestion.py` verified separately:
+  - *Extraction & chunking*: exact PDF page numbers and character spans, HTML title/section/paragraph/canonical URL, SRT cue timestamps/speakers and multi-cue combined locations (`03:12.000`–`03:26.000`, cues 2–3), legacy PDF CLI/V1/V2 regression, empty HTML/SRT handling, and atomic rejection of malformed SRT (cue 2 end `00:03:11,000` before start).
+  - *Indexing & retrieval (mocked offline embeddings, temporary Chroma collections)*: exact fact and citation retrieval for all three formats in one mixed collection, repeat import producing no duplicates, fact replacement (`every 18 days` -> `every 24 days`) removing stale chunks without affecting other sources, and zero partial indexing on empty input or malformed SRT.
+- **Remaining for full AA-002 acceptance** — `app/answer_generation.py` is still a placeholder; grounded answer generation with citations and explicit gap acknowledgment for unsupported questions remains open. Live `chroma_data/` and saved evaluation reports were not modified.
 
 ## Other open work
 

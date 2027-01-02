@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
+from dataclasses import dataclass
 import json
 import os
 from collections.abc import Iterator, Sequence
@@ -17,6 +18,7 @@ from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 
 from app.chunking import ChunkRecord
 from app.cli import write_json
+from app.sources import SOURCE_TYPE_PDF, SUPPORTED_SOURCE_TYPES
 from app.vector_store import CONTENT_TYPES, FRONT_MATTER_CONTENT_TYPES
 
 MODEL_NAME = "text-embedding-3-small"
@@ -54,6 +56,7 @@ def load_chunks(path: Path) -> tuple[list[ChunkRecord], str]:
             raise ValueError(f"Chunk record {row} must be a JSON object")
         chunk_id = chunk.get("chunk_id")
         text = chunk.get("text")
+        source_type = chunk.get("source_type")
         page = chunk.get("page_number")
         if not isinstance(chunk_id, str) or not chunk_id.strip():
             raise ValueError(f"Chunk record {row} requires a nonblank chunk_id")
@@ -62,8 +65,19 @@ def load_chunks(path: Path) -> tuple[list[ChunkRecord], str]:
         seen_ids.add(chunk_id)
         if not isinstance(text, str) or not text.strip():
             raise ValueError(f"Chunk {chunk_id!r} requires nonblank text")
-        if type(page) is not int or page < 1:
-            raise ValueError(f"Chunk {chunk_id!r} requires a positive integer page number")
+        if source_type is None or source_type == SOURCE_TYPE_PDF:
+            if type(page) is not int or page < 1:
+                raise ValueError(f"Chunk {chunk_id!r} requires a positive integer page number")
+        elif source_type in SUPPORTED_SOURCE_TYPES:
+            locations = chunk.get("locations")
+            if not isinstance(locations, list) or not locations or not all(
+                isinstance(loc, dict) for loc in locations
+            ):
+                raise ValueError(
+                    f"Chunk {chunk_id!r} ({source_type}) requires a nonempty locations list"
+                )
+        else:
+            raise ValueError(f"Chunk {chunk_id!r} has unsupported source_type {source_type!r}")
     return chunks, sha256(raw).hexdigest()
 
 
@@ -466,7 +480,12 @@ def save_embeddings(
 def inspect_single(chunk: ChunkRecord, questions: list[str]) -> None:
     text = chunk["text"]
     print(f"Chunk ID: {chunk['chunk_id']}")
-    print(f"Page number: {chunk['page_number']}")
+    if type(chunk.get("page_number")) is int:
+        print(f"Page number: {chunk['page_number']}")
+    elif chunk.get("citation"):
+        print(f"Citation: {chunk['citation']}")
+    elif chunk.get("source_type"):
+        print(f"Source type: {chunk['source_type']}")
     print(f"Character count: {len(text)}")
     print(f"Chunk text:\n{text}")
     inputs = [("Chunk", text), ("Question 1", questions[0]), ("Question 2", questions[1])]
@@ -515,7 +534,12 @@ def run(args: argparse.Namespace, started: float) -> None:
             chunk = chunks[selected]
             preview = " ".join(chunk["text"].split())[:200]
             print(f"Chunk ID: {chunk['chunk_id']}")
-            print(f"Page number: {chunk['page_number']}")
+            if type(chunk.get("page_number")) is int:
+                print(f"Page number: {chunk['page_number']}")
+            elif chunk.get("citation"):
+                print(f"Citation: {chunk['citation']}")
+            elif chunk.get("source_type"):
+                print(f"Source type: {chunk['source_type']}")
             print(f"Text preview: {preview}")
             print(f"Row index (zero-based): {selected}")
             print(f"First 10 values: {matrix[selected, :10]}")
