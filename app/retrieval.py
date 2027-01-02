@@ -11,7 +11,7 @@ import argparse
 from collections.abc import Sequence
 import math
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from chromadb.api.models.Collection import Collection
 import numpy as np
@@ -19,6 +19,11 @@ from openai import APIError
 import tiktoken
 
 from app.embeddings import MODEL_NAME, embed_question, format_openai_error
+from app.sources import (
+    SourceLocation,
+    decode_chunk_locations,
+    format_metadata_citation,
+)
 from app.vector_store import (
     COLLECTION_NAME,
     DEFAULT_CHROMA_DIR,
@@ -64,6 +69,8 @@ class RetrievedChunk(TypedDict):
     text: str
     metadata: dict[str, Any]
     distance: float
+    locations: NotRequired[list[SourceLocation]]
+    citation: NotRequired[str]
 
 
 class ExpandedChunk(TypedDict):
@@ -179,18 +186,32 @@ def query_chunks(
     for chunk_id, text, metadata, distance in zip(
         ids, documents, metadatas, distances, strict=True
     ):
+        meta_dict = dict(metadata or {})
         matches.append(
             {
                 "chunk_id": chunk_id,
                 "text": text,
-                "metadata": dict(metadata or {}),
+                "metadata": meta_dict,
                 "distance": float(distance),
+                "locations": decode_chunk_locations(meta_dict),
+                "citation": format_metadata_citation(meta_dict),
             }
         )
     # Note: Context window expansion (neighbor expansion) runs via
     # ``expand_neighbors_for_matches`` when expand_neighbors > 0, leaving base
     # vector-similarity ranking here completely unchanged.
     return matches
+
+
+def _chunk_owner_key(metadata: dict[str, Any]) -> str | None:
+    """Return the stable source boundary key (``source_id`` when present, else ``document_name``)."""
+    source_id = metadata.get("source_id")
+    if isinstance(source_id, str) and source_id.strip():
+        return source_id
+    doc_name = metadata.get("document_name")
+    if isinstance(doc_name, str) and doc_name.strip():
+        return doc_name
+    return None
 
 
 def _fetch_neighbors_batched(
@@ -205,8 +226,8 @@ def _fetch_neighbors_batched(
     Implements the batched fetch stage of context window expansion (neighbor expansion):
     - Issues at most one ``collection.get()`` call per hop (no per-chunk N+1 lookups).
     - Never computes additional embeddings for neighbor chunks.
-    - Enforces document-boundary protection by rejecting any fetched neighbor whose
-      ``document_name`` differs from its parent chunk.
+    - Enforces document/source-boundary protection by rejecting any fetched neighbor whose
+      ``source_id`` (or legacy ``document_name``) differs from its parent chunk.
     - Optionally excludes front-matter neighbors when ``exclude_front_matter=True``.
     """
     records: dict[str, dict[str, Any]] = {}
@@ -219,8 +240,8 @@ def _fetch_neighbors_batched(
 
     frontier_ids = [match["chunk_id"] for match in matches]
     for _hop in range(expand_neighbors):
-        # Map candidate neighbor_id -> expected document_name of the requesting chunk.
-        pending_doc_by_id: dict[str, str] = {}
+        # Map candidate neighbor_id -> expected owner key of the requesting chunk.
+        pending_owner_by_id: dict[str, str] = {}
         next_frontier: list[str] = []
 
         for current_id in frontier_ids:
@@ -228,24 +249,24 @@ def _fetch_neighbors_batched(
             if record is None:
                 continue
             meta = record["metadata"]
-            doc_name = meta.get("document_name")
-            if not isinstance(doc_name, str) or not doc_name:
+            owner_key = _chunk_owner_key(meta)
+            if owner_key is None:
                 continue
             for link_key in ("prev_chunk_id", "next_chunk_id"):
                 neighbor_id = meta.get(link_key)
                 if not isinstance(neighbor_id, str) or not neighbor_id.strip():
                     continue
                 if neighbor_id in records:
-                    # Existing chunk already loaded; still guard document match before traversing.
-                    if records[neighbor_id]["metadata"].get("document_name") == doc_name:
+                    # Existing chunk already loaded; still guard source match before traversing.
+                    if _chunk_owner_key(records[neighbor_id]["metadata"]) == owner_key:
                         next_frontier.append(neighbor_id)
                     continue
-                pending_doc_by_id.setdefault(neighbor_id, doc_name)
+                pending_owner_by_id.setdefault(neighbor_id, owner_key)
 
-        if not pending_doc_by_id:
+        if not pending_owner_by_id:
             break
 
-        batch_ids = list(pending_doc_by_id.keys())
+        batch_ids = list(pending_owner_by_id.keys())
         fetched = collection.get(ids=batch_ids, include=["documents", "metadatas"])
         fetched_ids = fetched.get("ids") or []
         fetched_docs = fetched.get("documents") or []
@@ -255,9 +276,9 @@ def _fetch_neighbors_batched(
             fetched_ids, fetched_docs, fetched_metas, strict=True
         ):
             meta_dict = dict(metadata or {})
-            expected_doc = pending_doc_by_id.get(chunk_id)
-            # Never expand across document boundaries even if metadata links are malformed.
-            if meta_dict.get("document_name") != expected_doc:
+            expected_owner = pending_owner_by_id.get(chunk_id)
+            # Never expand across source/document boundaries even if metadata links are malformed.
+            if _chunk_owner_key(meta_dict) != expected_owner:
                 continue
             # Keep front matter excluded from expanded context windows when filtering is active.
             if exclude_front_matter and meta_dict.get("content_type") in _FRONT_MATTER_TYPE_SET:
@@ -281,11 +302,11 @@ def _same_document_neighbor(
     link_key: str,
     records: dict[str, dict[str, Any]],
 ) -> str | None:
-    """Return a validated same-document neighbor ID from ``records``, or None."""
+    """Return a validated same-source neighbor ID from ``records``, or None."""
     neighbor_id = record["metadata"].get(link_key)
     if not isinstance(neighbor_id, str) or neighbor_id not in records:
         return None
-    if records[neighbor_id]["metadata"].get("document_name") != record["metadata"].get("document_name"):
+    if _chunk_owner_key(records[neighbor_id]["metadata"]) != _chunk_owner_key(record["metadata"]):
         return None
     return neighbor_id
 
@@ -394,16 +415,16 @@ def _group_and_order_windows(
     if not selected:
         return []
 
-    # Build undirected same-document adjacency among selected chunks to find overlapping windows.
+    # Build undirected same-source adjacency among selected chunks to find overlapping windows.
     adjacency: dict[str, set[str]] = {cid: set() for cid in selected}
     for cid, item in selected.items():
-        doc_name = item["metadata"].get("document_name")
+        owner_key = _chunk_owner_key(item["metadata"])
         for link_key in ("prev_chunk_id", "next_chunk_id"):
             neighbor_id = item["metadata"].get(link_key)
             if (
                 isinstance(neighbor_id, str)
                 and neighbor_id in selected
-                and selected[neighbor_id]["metadata"].get("document_name") == doc_name
+                and _chunk_owner_key(selected[neighbor_id]["metadata"]) == owner_key
             ):
                 adjacency[cid].add(neighbor_id)
                 adjacency[neighbor_id].add(cid)
@@ -434,6 +455,7 @@ def _group_and_order_windows(
         heads.sort(
             key=lambda cid: (
                 selected[cid]["metadata"].get("page_number", 0),
+                selected[cid]["metadata"].get("chunk_index", 0),
                 selected[cid]["metadata"].get("start_char", 0),
                 cid,
             )
@@ -454,6 +476,7 @@ def _group_and_order_windows(
         remaining.sort(
             key=lambda item: (
                 item["metadata"].get("page_number", 0),
+                item["metadata"].get("chunk_index", 0),
                 item["metadata"].get("start_char", 0),
                 item["chunk_id"],
             )
@@ -707,12 +730,19 @@ def print_retrieval_results(
     for rank, match in enumerate(matches, start=1):
         metadata = match["metadata"]
         document_name = metadata.get("document_name", "unknown")
-        page_number = metadata.get("page_number", "?")
+        source_type = metadata.get("source_type")
+        page_number = metadata.get("page_number")
         print(f"{rank}. ID: {match['chunk_id']}")
-        print(
-            f"   Document: {document_name} | Page: {page_number} | "
-            f"Distance: {match['distance']:.6f}"
-        )
+        if source_type and source_type != "pdf":
+            citation = match.get("citation") or format_metadata_citation(metadata)
+            print(f"   Citation: {citation} | Distance: {match['distance']:.6f}")
+            if metadata.get("canonical_url"):
+                print(f"   Canonical URL: {metadata['canonical_url']}")
+        else:
+            print(
+                f"   Document: {document_name} | Page: {page_number if page_number is not None else '?'} | "
+                f"Distance: {match['distance']:.6f}"
+            )
         print(f"   Text preview: {text_preview(match['text'])}")
 
 
@@ -751,7 +781,8 @@ def print_expanded_retrieval_results(
             f"(dist={window['best_distance']:.6f}) | Tokens: {window['token_count']:,} ==="
         )
         for chunk in window["chunks"]:
-            page_number = chunk["metadata"].get("page_number", "?")
+            meta = chunk["metadata"]
+            page_number = meta.get("page_number")
             if chunk["is_direct_match"]:
                 role = (
                     f"[DIRECT MATCH | rank #{chunk['retrieval_rank']} | "
@@ -759,7 +790,11 @@ def print_expanded_retrieval_results(
                 )
             else:
                 role = f"[NEIGHBOR | hop={chunk['hop_distance']}]"
-            print(f"  {role} Page {page_number} | ID: {chunk['chunk_id']} ({chunk['token_count']} tok)")
+            if meta.get("source_type") and meta.get("source_type") != "pdf":
+                loc_label = format_metadata_citation(meta)
+            else:
+                loc_label = f"Page {page_number if page_number is not None else '?'}"
+            print(f"  {role} {loc_label} | ID: {chunk['chunk_id']} ({chunk['token_count']} tok)")
             print(f"    Text preview: {text_preview(chunk['text'])}")
 
 

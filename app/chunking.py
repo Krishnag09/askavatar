@@ -27,17 +27,32 @@ from app.document_analysis import (
     validate_page_records,
 )
 from app.preprocessing import hash_paragraph
+from app.sources import (
+    SOURCE_TYPE_HTML,
+    SOURCE_TYPE_PDF,
+    SOURCE_TYPE_SRT,
+    PdfLocation,
+    SourceDocument,
+    SourceLocation,
+    TextBlock,
+    format_citation,
+    validate_source_document,
+)
 
 STRATEGY_FIXED = "fixed"
 STRATEGY_RECURSIVE = "recursive"
+STRATEGY_BLOCKS = "blocks"
 VERSION_V1 = "v1"
 VERSION_V2 = "v2"
+VERSION_AA002 = "aa002"
 
 DEFAULT_CHUNK_SIZE = 800
 DEFAULT_V1_OVERLAP = 150
 DEFAULT_V2_OVERLAP = 0
+DEFAULT_SRT_GAP_MS = 30_000
 SMALL_CHUNK_THRESHOLD = 100
 PARAGRAPH_SEPARATOR = "\n\n"
+SRT_CUE_SEPARATOR = "\n"
 FALLBACK_LEVELS: tuple[str, ...] = ("line", "sentence", "word", "char")
 
 # Bullet / numbered list prefixes (including standalone bullet glyphs on their own line,
@@ -109,14 +124,22 @@ _MINOR_TITLE_WORDS: frozenset[str] = frozenset(
 
 
 class ChunkRecord(TypedDict):
-    """Chunk schema compatible with V1 fixed-window and V2 recursive chunking."""
+    """Chunk schema compatible with V1 fixed-window, V2 recursive, and AA-002 block chunking."""
 
     chunk_id: str
     document_name: str
-    page_number: int
+    page_number: NotRequired[int]
     text: str
-    start_char: int
-    end_char: int
+    start_char: NotRequired[int]
+    end_char: NotRequired[int]
+    source_id: NotRequired[str]
+    source_type: NotRequired[str]
+    title: NotRequired[str]
+    canonical_url: NotRequired[str | None]
+    block_ids: NotRequired[list[str]]
+    locations: NotRequired[list[SourceLocation]]
+    citation: NotRequired[str]
+    chunk_index: NotRequired[int]
     paragraph_ids: NotRequired[list[str]]
     source_pages: NotRequired[list[int]]
     paragraph_source_pages: NotRequired[dict[str, list[int]]]
@@ -956,7 +979,7 @@ def _chunk_single_page_v2(
 
 
 def _link_neighbor_chunks(chunks: list[ChunkRecord]) -> None:
-    """Wire ``prev_chunk_id`` and ``next_chunk_id`` across consecutive chunks per document.
+    """Wire ``prev_chunk_id`` and ``next_chunk_id`` across consecutive chunks per source.
 
     These links enable future retrieval-time context window expansion (neighbor
     expansion)—fetching surrounding chunks on demand instead of duplicating text
@@ -965,9 +988,240 @@ def _link_neighbor_chunks(chunks: list[ChunkRecord]) -> None:
     Runs in O(M) time and O(1) extra space after chunk IDs are finalized.
     """
     for left, right in pairwise(chunks):
-        if left["document_name"] == right["document_name"]:
+        left_owner = left.get("source_id") or left["document_name"]
+        right_owner = right.get("source_id") or right["document_name"]
+        if left_owner == right_owner:
             left["next_chunk_id"] = right["chunk_id"]
             right["prev_chunk_id"] = left["chunk_id"]
+
+
+# ---------------------------------------------------------------------------
+# AA-002 Shared Block Chunking (PDF, Saved HTML, Timed SRT)
+# ---------------------------------------------------------------------------
+
+
+def _block_boundary_changed(
+    previous: TextBlock,
+    current: TextBlock,
+    *,
+    max_srt_gap_ms: int,
+) -> bool:
+    """Return True when ``current`` starts a new natural unit that must not merge with ``previous``."""
+    if previous["source_id"] != current["source_id"] or previous["source_type"] != current["source_type"]:
+        return True
+
+    source_type = current["source_type"]
+    prev_loc = previous["location"]
+    curr_loc = current["location"]
+
+    if source_type == SOURCE_TYPE_PDF:
+        return prev_loc.get("page_number") != curr_loc.get("page_number")
+
+    if source_type == SOURCE_TYPE_HTML:
+        prev_section = prev_loc.get("section_path") or [prev_loc.get("section")]
+        curr_section = curr_loc.get("section_path") or [curr_loc.get("section")]
+        return prev_section != curr_section
+
+    if source_type == SOURCE_TYPE_SRT:
+        prev_end = prev_loc.get("end_ms")
+        curr_start = curr_loc.get("start_ms")
+        if type(prev_end) is int and type(curr_start) is int:
+            return (curr_start - prev_end) > max_srt_gap_ms
+        return False
+
+    return False
+
+
+def _make_block_chunk(
+    *,
+    source: SourceDocument,
+    blocks: Sequence[TextBlock],
+    locations: Sequence[SourceLocation],
+    text: str,
+    chunk_index: int,
+    split_fallback: str | None,
+    split_piece_index: int | None = None,
+) -> ChunkRecord:
+    """Build a deterministic multi-format chunk carrying all contributing locations."""
+    source_id = source["source_id"]
+    source_type = source["source_type"]
+    title = source["title"]
+    document_name = source["document_name"]
+    canonical_url = source.get("canonical_url")
+    location_list: list[SourceLocation] = [dict(loc) for loc in locations]  # type: ignore[misc]
+    block_ids = [block["block_id"] for block in blocks]
+
+    identity_payload: list[object] = [
+        VERSION_AA002,
+        source_type,
+        source_id,
+        location_list,
+        text,
+    ]
+    if split_piece_index is not None:
+        identity_payload.append(split_piece_index)
+    identity = json.dumps(identity_payload, sort_keys=True, ensure_ascii=False)
+
+    chunk: ChunkRecord = {
+        "chunk_id": sha256(identity.encode("utf-8")).hexdigest(),
+        "document_name": document_name,
+        "text": text,
+        "source_id": source_id,
+        "source_type": source_type,
+        "title": title,
+        "block_ids": block_ids,
+        "locations": location_list,
+        "citation": format_citation(
+            title=title,
+            source_type=source_type,
+            locations=location_list,
+            canonical_url=canonical_url,
+        ),
+        "chunk_index": chunk_index,
+        "strategy": STRATEGY_BLOCKS,
+        "strategy_version": VERSION_AA002,
+        "split_fallback": split_fallback,
+        "prev_chunk_id": None,
+        "next_chunk_id": None,
+    }
+    if canonical_url is not None:
+        chunk["canonical_url"] = canonical_url
+
+    if source_type == SOURCE_TYPE_PDF and location_list:
+        first_loc = location_list[0]
+        last_loc = location_list[-1]
+        if first_loc["kind"] == SOURCE_TYPE_PDF and last_loc["kind"] == SOURCE_TYPE_PDF:
+            chunk["page_number"] = first_loc["page_number"]
+            chunk["start_char"] = first_loc["start_char"]
+            chunk["end_char"] = last_loc["end_char"]
+            chunk["source_pages"] = sorted(
+                {loc["page_number"] for loc in location_list if loc["kind"] == SOURCE_TYPE_PDF}
+            )
+
+    return chunk
+
+
+def chunk_source_document(
+    source: SourceDocument,
+    *,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    overlap: int = DEFAULT_V2_OVERLAP,
+    max_srt_gap_ms: int = DEFAULT_SRT_GAP_MS,
+) -> list[ChunkRecord]:
+    """Pack ordered ``TextBlock``s from any supported source into coherent chunks.
+
+    Preserves natural source boundaries (PDF pages, HTML sections, and large SRT
+    timestamp pauses) while retaining every contributing block location on each chunk.
+    Oversized single blocks reuse ``split_oversized_paragraph``.
+    """
+    validate_window(chunk_size, overlap)
+    if max_srt_gap_ms < 0:
+        raise ValueError("max_srt_gap_ms must be non-negative")
+    validated = validate_source_document(source)
+    blocks = validated["blocks"]
+    if not blocks:
+        return []
+
+    separator = (
+        SRT_CUE_SEPARATOR
+        if validated["source_type"] == SOURCE_TYPE_SRT
+        else PARAGRAPH_SEPARATOR
+    )
+
+    def joined_block_len(items: Sequence[TextBlock]) -> int:
+        if not items:
+            return 0
+        return sum(len(item["text"]) for item in items) + len(separator) * (len(items) - 1)
+
+    chunks: list[ChunkRecord] = []
+    buffer: list[TextBlock] = []
+
+    def flush_buffer() -> list[TextBlock]:
+        flushed = list(buffer)
+        buffer.clear()
+        if not flushed:
+            return []
+        text = separator.join(item["text"] for item in flushed)
+        locations = [item["location"] for item in flushed]
+        chunks.append(
+            _make_block_chunk(
+                source=validated,
+                blocks=flushed,
+                locations=locations,
+                text=text,
+                chunk_index=len(chunks),
+                split_fallback=None,
+            )
+        )
+        return flushed
+
+    for block in blocks:
+        if buffer and _block_boundary_changed(
+            buffer[-1],
+            block,
+            max_srt_gap_ms=max_srt_gap_ms,
+        ):
+            flush_buffer()
+
+        if len(block["text"]) > chunk_size:
+            flush_buffer()
+            base_offset = (
+                block["location"]["start_char"]
+                if block["location"]["kind"] == SOURCE_TYPE_PDF
+                else 0
+            )
+            pieces = split_oversized_paragraph(
+                block["text"],
+                chunk_size,
+                base_offset=base_offset,
+                overlap=overlap,
+            )
+            for piece_idx, piece in enumerate(pieces):
+                if block["location"]["kind"] == SOURCE_TYPE_PDF:
+                    piece_loc: PdfLocation = {
+                        "kind": "pdf",
+                        "page_number": block["location"]["page_number"],
+                        "start_char": piece.start_char,
+                        "end_char": piece.end_char,
+                    }
+                    if "chapter" in block["location"]:
+                        piece_loc["chapter"] = block["location"]["chapter"]
+                    piece_locations: list[SourceLocation] = [piece_loc]
+                else:
+                    piece_locations = [dict(block["location"])]  # type: ignore[list-item]
+                chunks.append(
+                    _make_block_chunk(
+                        source=validated,
+                        blocks=[block],
+                        locations=piece_locations,
+                        text=piece.text,
+                        chunk_index=len(chunks),
+                        split_fallback=piece.fallback,
+                        split_piece_index=piece_idx,
+                    )
+                )
+            continue
+
+        if buffer and joined_block_len([*buffer, block]) > chunk_size:
+            flushed = flush_buffer()
+            if overlap > 0 and len(flushed) > 1:
+                carried: list[TextBlock] = []
+                for prev_block in reversed(flushed[1:]):
+                    trial = [prev_block, *carried]
+                    if (
+                        joined_block_len(trial) <= overlap
+                        and joined_block_len([*trial, block]) <= chunk_size
+                    ):
+                        carried = trial
+                    else:
+                        break
+                buffer.extend(carried)
+
+        buffer.append(block)
+
+    flush_buffer()
+    _link_neighbor_chunks(chunks)
+    return chunks
 
 
 def chunk_pages_recursive_with_stats(
@@ -1233,19 +1487,30 @@ def main(argv: Sequence[str] | None = None) -> None:
         input_path = args.pages_path.expanduser()
         output_path = args.output.expanduser()
         with input_path.open(encoding="utf-8") as source:
-            pages = json.load(source)
-        if not isinstance(pages, list):
-            raise ValueError("Expected a JSON array of page records")
+            payload = json.load(source)
 
-        if args.strategy == STRATEGY_RECURSIVE:
-            chunks, oversized_count = chunk_pages_recursive_with_stats(
-                pages,
+        is_source_document = isinstance(payload, dict) and "source_type" in payload and "blocks" in payload
+        if is_source_document:
+            block_overlap = args.overlap if args.overlap is not None else DEFAULT_V2_OVERLAP
+            chunks = chunk_source_document(
+                payload,
                 chunk_size=args.chunk_size,
-                overlap=overlap,
+                overlap=block_overlap,
             )
-        else:
-            chunks = chunk_pages(pages, args.chunk_size, overlap)
             oversized_count = 0
+        elif isinstance(payload, list):
+            pages = payload
+            if args.strategy == STRATEGY_RECURSIVE:
+                chunks, oversized_count = chunk_pages_recursive_with_stats(
+                    pages,
+                    chunk_size=args.chunk_size,
+                    overlap=overlap,
+                )
+            else:
+                chunks = chunk_pages(pages, args.chunk_size, overlap)
+                oversized_count = 0
+        else:
+            raise ValueError("Expected a JSON array of page records or a normalized SourceDocument object")
 
         write_json(output_path, chunks, source=input_path, overwrite=args.overwrite)
     except FileExistsError:
@@ -1254,7 +1519,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.exit(1, f"Error: {exc}\n")
 
     print(f"Saved chunks to {output_path}")
-    if args.strategy == STRATEGY_RECURSIVE:
+    if is_source_document:
+        lengths = [len(chunk["text"]) for chunk in chunks]
+        average = sum(lengths) / len(lengths) if lengths else 0
+        print(f"Source type: {payload['source_type']} | Title: {payload['title']}")
+        print(f"Total chunks: {len(chunks)}")
+        print(
+            f"Character lengths (min/avg/max): "
+            f"{min(lengths, default=0)} / {average:.2f} / {max(lengths, default=0)}"
+        )
+    elif args.strategy == STRATEGY_RECURSIVE:
         # Compute V1 baseline on the same input (with standard V1 overlap) for direct comparison.
         v1_overlap = min(DEFAULT_V1_OVERLAP, max(0, args.chunk_size - 1))
         v1_chunks = chunk_pages(pages, chunk_size=args.chunk_size, overlap=v1_overlap)
