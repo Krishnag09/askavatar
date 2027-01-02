@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
+from dataclasses import dataclass
 import json
 import os
 from collections.abc import Iterator, Sequence
